@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint, format, types & audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+      - name: Dependency vulnerability audit
+        run: npm audit --audit-level=high
+
+  api:
+    name: API & ingestion tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: insightbi_test
+          POSTGRES_USER: insightbi
+          # Throwaway credential for an ephemeral CI container, not a secret.
+          POSTGRES_PASSWORD: ci-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U insightbi -d insightbi_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://insightbi:ci-password@localhost:5432/insightbi_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Tests with coverage thresholds (fixture workbook, real PostgreSQL)
+        run: npm run test:coverage -w apps/api
+      - run: npm run build -w apps/api
+
+  web:
+    name: Web tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Tests with coverage thresholds
+        run: npm run test:coverage -w apps/web
+      - run: npm run build -w apps/web
+
+  e2e:
+    name: End-to-end (Playwright, production CSP)
+    runs-on: ubuntu-latest
+    needs: [api, web]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: insightbi_e2e
+          POSTGRES_USER: insightbi
+          POSTGRES_PASSWORD: ci-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U insightbi -d insightbi_e2e"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      E2E_DATABASE_URL: postgresql://insightbi:ci-password@localhost:5432/insightbi_e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  docker:
+    name: Docker images & compose smoke test
+    runs-on: ubuntu-latest
+    needs: [quality, api, web]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate an ephemeral database password
+        run: |
+          SECRET=$(openssl rand -hex 32)
+          echo "::add-mask::$SECRET"
+          echo "POSTGRES_PASSWORD=$SECRET" >> "$GITHUB_ENV"
+      - name: Build and start the stack (db, migrate, api, web)
+        run: docker compose up -d --build
+      - name: Wait until nginx proxies the API
+        run: |
+          for i in $(seq 1 90); do
+            # 503 no_data: nginx, the API and the migrated database are up, nothing loaded yet.
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/meta || true)
+            [ "$code" = "503" ] && exit 0
+            sleep 2
+          done
+          docker compose ps
+          exit 1
+      - name: Load the fixture with the ingest job
+        run: docker compose run --rm ingest --fixture
+      - name: "Smoke test: dashboards, aggregations, caching and CSV through nginx"
+        run: |
+          set -eu
+          WEB=http://localhost:8080
+          API=$WEB/api/v1
+          # The single-page app (and a deep link) is served with its security headers.
+          curl -fsS -D headers.txt -o index.html "$WEB/customers?country=France"
+          grep -q '<div id="root">' index.html
+          grep -qi "^content-security-policy: default-src 'self'" headers.txt
+          grep -qi '^x-content-type-options: nosniff' headers.txt
+          # Hand-computed fixture values (apps/api/tests/support/fixture-expectations.ts).
+          curl -fsS "$API/kpis?metric=net_revenue&metric=orders" -D kpi-headers.txt -o kpis.json
+          # Money is float8 on the wire: compare within a tolerance; counts exactly.
+          jq -e '(.values[] | select(.metric == "net_revenue") | .value - 187.68) | . * . < 1e-12' kpis.json
+          jq -e '(.values[] | select(.metric == "orders") | .value) == 8' kpis.json
+          curl -fsS "$API/breakdown?dimension=country&metric=net_revenue&country=France" -o france.json
+          jq -e '.rows[0].key == "France" and ((.rows[0].value - 37.18) | . * . < 1e-12)' france.json
+          curl -fsS "$API/data-quality" | jq -e '.run.rowsRead == 20 and .run.rowsLoaded == 12'
+          # Revalidation: the same request with its ETag answers 304.
+          ETAG=$(grep -i '^etag:' kpi-headers.txt | cut -d' ' -f2 | tr -d '\r')
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "If-None-Match: $ETAG" "$API/kpis?metric=net_revenue&metric=orders")
+          test "$code" = "304"
+          # CSV export of the same slice.
+          curl -fsS "$API/timeseries?metric=net_revenue&grain=month&format=csv" | grep -q '2010-12-01'
+          # Invalid input is rejected, not executed.
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$API/breakdown?dimension=password&metric=net_revenue")
+          test "$code" = "400"
+          # The API documentation is reachable through the proxy.
+          curl -fsS "$WEB/api/docs/" | grep -qi "swagger"
+          curl -fsS "$WEB/api/openapi.json" | jq -e '.paths | has("/kpis")'
+          # Source maps are not served in production.
+          BUNDLE=$(grep -o 'assets/index-[^"]*\.js' index.html | head -1)
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$WEB/$BUNDLE.map")
+          test "$code" = "404"
+          # Neither application container runs as root.
+          test "$(docker compose exec -T api id -u)" != "0"
+          test "$(docker compose exec -T web id -u)" != "0"
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Tear down
+        if: always()
+        run: docker compose --profile job down -v
