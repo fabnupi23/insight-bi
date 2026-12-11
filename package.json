@@ -1,0 +1,40 @@
+{
+  "name": "insight-bi",
+  "version": "1.0.0",
+  "description": "Business intelligence dashboard over a real retail dataset: reproducible ELT into a star schema, a metric layer with aggregation APIs, and interactive React dashboards with filtering, segmentation, cohorts and reporting.",
+  "license": "MIT",
+  "author": "Fabián Núñez",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev -w apps/api",
+    "dev:web": "npm run dev -w apps/web",
+    "data:download": "npm run data:download -w apps/api",
+    "db:migrate": "npm run db:migrate -w apps/api",
+    "ingest": "npm run ingest -w apps/api --",
+    "build": "npm run build -w apps/api && npm run build -w apps/web",
+    "lint": "npm run lint -w apps/api && npm run lint -w apps/web",
+    "typecheck": "npm run typecheck -w apps/api && npm run typecheck -w apps/web && tsc -p e2e",
+    "test": "npm run test -w apps/api && npm run test -w apps/web",
+    "test:coverage": "npm run test:coverage -w apps/api && npm run test:coverage -w apps/web",
+    "test:e2e": "playwright test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "dotenv": "^18.0.10",
+    "prettier": "^3.10.2"
+  },
+  "allowScripts": {
+    "@scarf/scarf": false,
+    "esbuild@0.28.2": true
+  }
+}

@@ -1,0 +1,13 @@
+**/node_modules
+**/dist
+**/coverage
+e2e
+test-results
+playwright-report
+docs
+scripts
+.local
+.data
+**/.env
+**/.env.*
+*.md
