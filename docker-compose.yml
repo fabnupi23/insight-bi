@@ -1,0 +1,77 @@
+# InsightBI: PostgreSQL, a one-shot migration, the API and the dashboards behind nginx.
+# Secrets come from `.env` (copy .env.docker.example); none are hard-coded.
+#
+#   cp .env.docker.example .env               # then set POSTGRES_PASSWORD
+#   docker compose up -d --build              # db, migrate, api, web -> http://localhost:8080
+#   docker compose run --rm ingest --fixture  # small hand-built dataset (seconds)
+#   docker compose run --rm ingest            # real UCI Online Retail II (~45 MB download, ~1-2 min)
+#
+# Dashboards are read-only: data changes only through the ingest job.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: insightbi
+      POSTGRES_USER: insightbi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U insightbi -d insightbi"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    image: insightbi-api:local
+    command: ["node", "dist/cli/migrate.js"]
+    environment: &api-env
+      DATABASE_URL: postgresql://insightbi:${POSTGRES_PASSWORD}@db:5432/insightbi
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  ingest:
+    image: insightbi-api:local
+    entrypoint: ["node", "dist/cli/ingest.js"]
+    command: []
+    environment: *api-env
+    volumes:
+      - dataset:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    profiles: ["job"]
+
+  api:
+    image: insightbi-api:local
+    environment:
+      <<: *api-env
+      API_RATE_LIMIT: ${API_RATE_LIMIT:-300}
+      # One proxy hop (nginx): rate limiting keys on the real client address.
+      TRUST_PROXY: "1"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    image: insightbi-web:local
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  dataset:
